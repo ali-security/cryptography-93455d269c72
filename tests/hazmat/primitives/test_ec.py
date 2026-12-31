@@ -1245,3 +1245,107 @@ class TestECDH:
 
         with pytest.raises(ValueError):
             key.exchange(ec.ECDH(), public_key)
+
+
+def test_invalid_sect_public_keys(backend):
+    _skip_curve_unsupported(backend, ec.SECT571K1())
+    public_numbers = ec.EllipticCurvePublicNumbers(1, 1, ec.SECT571K1())
+    with pytest.raises(ValueError):
+        public_numbers.public_key()
+
+    point = binascii.unhexlify(
+        b"0400000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000010000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000001"
+    )
+    with pytest.raises(ValueError):
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECT571K1(), point)
+
+    der = binascii.unhexlify(
+        b"3081a7301006072a8648ce3d020106052b810400260381920004000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000100000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"00001"
+    )
+    with pytest.raises(ValueError):
+        serialization.load_der_public_key(der)
+
+    pem = textwrap.dedent("""-----BEGIN PUBLIC KEY-----
+    MIGnMBAGByqGSM49AgEGBSuBBAAmA4GSAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    AAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=
+    -----END PUBLIC KEY-----""").encode()
+    with pytest.raises(ValueError):
+        serialization.load_pem_public_key(pem)
+
+
+@pytest.mark.parametrize(
+    "curve",
+    [
+        ec.SECT163K1(),
+        ec.SECT233K1(),
+        ec.SECT283K1(),
+        ec.SECT409K1(),
+        ec.SECT571K1(),
+    ],
+)
+def test_sect_small_order_public_key_rejected(backend, curve):
+    # (0, 1) lies on every Koblitz curve (b == 1) and has order 2, so it is
+    # on the curve but outside the prime-order subgroup. Every public key
+    # loading path must reject it via the subgroup check.
+    _skip_curve_unsupported(backend, curve)
+    match = r"Invalid EC key \(key out of range, infinity, etc\.\)"
+
+    def to_pem(der):
+        b64 = binascii.b2a_base64(der, newline=False)
+        lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+        return (
+            b"-----BEGIN PUBLIC KEY-----\n"
+            + b"\n".join(lines)
+            + b"\n-----END PUBLIC KEY-----\n"
+        )
+
+    # Valid keys on the same curve still load through every path.
+    valid = ec.generate_private_key(curve, backend).public_key()
+    valid_der = valid.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    valid_point = valid.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    assert valid.public_numbers().public_key(backend) == valid
+    assert (
+        ec.EllipticCurvePublicKey.from_encoded_point(curve, valid_point)
+        == valid
+    )
+    assert serialization.load_der_public_key(valid_der, backend) == valid
+    assert (
+        serialization.load_pem_public_key(to_pem(valid_der), backend) == valid
+    )
+
+    with pytest.raises(ValueError, match=match):
+        ec.EllipticCurvePublicNumbers(0, 1, curve).public_key(backend)
+
+    coord_size = (curve.key_size + 7) // 8
+    point = (
+        b"\x04"
+        + (0).to_bytes(coord_size, "big")
+        + (1).to_bytes(coord_size, "big")
+    )
+    assert len(point) == len(valid_point)
+    with pytest.raises(ValueError, match=match):
+        ec.EllipticCurvePublicKey.from_encoded_point(curve, point)
+
+    der = valid_der[: -len(point)] + point
+    with pytest.raises(ValueError, match=match):
+        serialization.load_der_public_key(der, backend)
+
+    with pytest.raises(ValueError, match=match):
+        serialization.load_pem_public_key(to_pem(der), backend)
